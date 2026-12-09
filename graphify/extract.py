@@ -2560,6 +2560,44 @@ def _normalize_ts_tag_and_import_annotations(source: bytes, *, tsx: bool = False
     return bytes(result)
 
 
+_ES_MODULE_SYNTAX_RE = re.compile(rb"^[ \t]*(?:import[ \t{*\"']|export[ \t{*])", re.M)
+_APPS_SCRIPT_PROJECT_CACHE: dict[str, str | None] = {}
+
+
+def _apps_script_project(source_file: str, root: Path | None = None) -> str | None:
+    """The Apps Script project a script file belongs to, or None.
+
+    Google Apps Script has no modules: every .gs/.js file of a project (the
+    directory holding ``appsscript.json``) runs in ONE shared global scope, so a
+    call into another file of the same project is real without any import. A
+    .js file with ES ``import``/``export`` statements is a module (not valid
+    Apps Script) and stays under the #1659 import-evidence rule. A guarded
+    ``module.exports = …`` (common for running the same file under Node tests)
+    does not make a file a module here."""
+    p = Path(source_file)
+    if root is not None and not p.is_absolute():
+        p = Path(root) / p
+    key = str(p)
+    if key in _APPS_SCRIPT_PROJECT_CACHE:
+        return _APPS_SCRIPT_PROJECT_CACHE[key]
+    project = None
+    if p.suffix.lower() in (".gs", ".js"):
+        for d in p.parents:
+            if (d / "appsscript.json").is_file():
+                project = str(d)
+                break
+            if (d / ".git").exists() or (root is not None and d == Path(root)):
+                break
+        if project is not None and p.suffix.lower() == ".js":
+            try:
+                if _ES_MODULE_SYNTAX_RE.search(p.read_bytes()):
+                    project = None
+            except OSError:
+                project = None
+    _APPS_SCRIPT_PROJECT_CACHE[key] = project
+    return project
+
+
 def extract_js(path: Path) -> dict:
     """Extract classes, functions, arrow functions, and imports from a .js/.ts/.tsx/.mts/.cts file."""
     suffix = effective_suffix(path).lower()
@@ -5233,7 +5271,7 @@ def _lang_is_case_insensitive(source_file: object) -> bool:
 # no family and are never filtered — same permissive default as before.
 _LANG_FAMILY_BY_EXT: dict[str, str] = {
     # JS/TS module graph (SFCs embed JS/TS)
-    ".js": "jsts", ".jsx": "jsts", ".mjs": "jsts", ".cjs": "jsts",
+    ".js": "jsts", ".jsx": "jsts", ".mjs": "jsts", ".cjs": "jsts", ".gs": "jsts",
     ".ts": "jsts", ".tsx": "jsts", ".mts": "jsts", ".cts": "jsts",
     ".vue": "jsts", ".svelte": "jsts", ".astro": "jsts", ".ejs": "jsts",
     # JVM interop
@@ -12422,6 +12460,7 @@ _DISPATCH: dict[str, Any] = {
     ".jsx": extract_js,
     ".mjs": extract_js,
     ".cjs": extract_js,
+    ".gs": extract_js,   # Google Apps Script: JavaScript (V8) in a shared global scope
     ".ts": extract_js,
     ".tsx": extract_js,
     ".mts": extract_js,
@@ -14668,7 +14707,7 @@ def extract(
     # JS/TS/JSX modules have no implicit cross-module scope: a call into another
     # file is real ONLY if the caller imported it. So a cross-file call from one
     # of these files with no import evidence is gated below (#1659).
-    _JS_TS_CALL_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+    _JS_TS_CALL_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".gs")
     _go_module_cache: dict[Path, str | None] = {}
     # Enum members (`case_of`) and fields/properties (`defines`) are never what a
     _attach_cpp_out_of_line_methods(
@@ -14979,7 +15018,14 @@ def extract(
             return (
                 candidate_id in imported_symbols
                 or (candidate_file_nid is not None and candidate_file_nid in imported_modules)
+                or _same_apps_script_project(candidate_id)
             )
+
+        def _same_apps_script_project(candidate_id: str) -> bool:
+            # Apps Script: one global scope per project, no imports at all.
+            caller_project = _apps_script_project(str(rc.get("source_file", "")), root)
+            return caller_project is not None and caller_project == _apps_script_project(
+                nid_to_source_file.get(candidate_id, ""), root)
 
         # C#: an unqualified call binds to a member of the caller's own type
         # first. The extractor already does that in-file (#4252), but a partial
@@ -15027,6 +15073,11 @@ def extract(
             # unique evidence-backed pick we skip, preserving the #543 guard
             # against over-connecting common short names (log, execute, find).
             symbol_matches = [c for c in candidates if c in imported_symbols]
+            if not symbol_matches:
+                # Apps Script: the one candidate in the caller's own project
+                # (shared global scope) is the binding, e.g. over a same-named
+                # stub in a Node test file.
+                symbol_matches = [c for c in candidates if _same_apps_script_project(c)]
             if len(symbol_matches) == 1:
                 tgt = symbol_matches[0]
                 has_import_evidence = True
