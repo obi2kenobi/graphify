@@ -348,7 +348,7 @@ def _run_rg(
     """Run ``rg`` for ``symbol(`` under ``root``. Returns (file, line, text) hits
     relative to ``root``, or ``None`` when ``rg`` is unavailable/unusable."""
     if shutil.which("rg") is None:
-        return None
+        return _run_git_grep(symbol, root, glob)
     pattern = r"\b" + re.escape(symbol) + r"\s*\("
     cmd = ["rg", "--no-heading", "-n", "--null", "--no-messages"]
     for g in (glob,) if isinstance(glob, str) else (glob or ()):
@@ -394,6 +394,34 @@ def _run_rg(
         if not sep or not (lineno.isascii() and lineno.isdigit()):
             return None
         hits.append((_norm_path(path).removeprefix("./"), int(lineno), text.strip()))
+    return hits
+
+
+def _run_git_grep(
+    symbol: str, root: Path, glob: "str | tuple[str, ...] | None"
+) -> "list[tuple[str, int, str]] | None":
+    """Fallback for ``_run_rg`` when ripgrep is missing: ``git grep`` over the
+    tracked files of ``root`` (same ``symbol(`` pattern, POSIX ERE). ``None``
+    when ``root`` is not a git work tree or git fails."""
+    if shutil.which("git") is None:
+        return None
+    pattern = r"(^|[^A-Za-z0-9_$])" + re.escape(symbol).replace("\\_", "_") + r"[[:space:]]*\("
+    cmd = ["git", "-C", str(root), "grep", "-n", "-z", "-I", "-E", "-e", pattern, "--"]
+    globs = (glob,) if isinstance(glob, str) else (glob or ())
+    cmd += [f":(glob)**/{g}" for g in globs] or ["."]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    hits: list[tuple[str, int, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\0", 2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            return None
+        hits.append((_norm_path(parts[0]).removeprefix("./"), int(parts[1]), parts[2].strip()))
     return hits
 
 
@@ -477,7 +505,7 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     hits = _run_rg(sym_simple, graph.root, glob)
     if hits is None:
         print(
-            "note: rg cross-check skipped (ripgrep not installed); "
+            "note: rg cross-check skipped (neither ripgrep nor a git work tree); "
             "graph callers may under-report",
             file=out,
         )
@@ -723,6 +751,24 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
             if key not in seen:
                 seen.add(key)
                 rows.append(key)
+    # Text cross-check: tests that load the code without importing it (Node
+    # `vm.runInContext(fs.readFileSync("gas/X.js"))` then `ctx.fn(...)`, Apps
+    # Script projects) leave no call edge in the graph. A call `NAME(` written in
+    # a test file is evidence the test exercises NAME; listed with "(text)".
+    # Only when the graph has no test edge and the simple name has a single
+    # definition: text cannot tell same-named definitions apart.
+    sym = _simple(_symbol_of_label(_parse_name(name)[1]))
+    ext = PurePosixPath(str(node.get("source_file") or "").replace("\\", "/")).suffix
+    unique = len(resolve(graph, sym)) == 1
+    hits = (_run_rg(sym, graph.root, _EXT_TO_GLOB.get(ext)) or []) if (not rows and unique) else []
+    in_graph = {r[0] for r in rows}
+    per_file: dict[str, list[int]] = {}
+    for f, ln, _text in hits:
+        if _is_test_path(f) and f not in in_graph:
+            per_file.setdefault(f, []).append(ln)
+    for f, lines in per_file.items():
+        # one row per test file: the first call line and how many there are
+        rows.append((f, min(lines), f"(text, {len(lines)} call line{'s' if len(lines) > 1 else ''})"))
     if not rows:
         print(f"no tests found exercising {node.get('label')}", file=out)
         return EXIT_OK

@@ -358,6 +358,9 @@ _TEST_DIR_SEGMENTS = frozenset({"tests", "test", "spec", "specs", "__tests__"})
 #   *Test.java / *Tests.cs (case-sensitive convention, handled below)
 _TEST_FILENAME_PATTERNS = (
     re.compile(r"^test_.*", re.IGNORECASE),
+    # kebab-case JS/shell test scripts: `test-anticipato.js`, `test-deploy.sh`
+    # (Node projects that run `node tools/test-x.js` with no test framework).
+    re.compile(r"^test-.+\.[A-Za-z0-9]+$", re.IGNORECASE),
     re.compile(r".*_test\..+$", re.IGNORECASE),
     re.compile(r".*\.test\..+$", re.IGNORECASE),
     re.compile(r".*\.spec\..+$", re.IGNORECASE),
