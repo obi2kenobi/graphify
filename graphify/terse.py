@@ -759,7 +759,10 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     # definition: text cannot tell same-named definitions apart.
     sym = _simple(_symbol_of_label(_parse_name(name)[1]))
     ext = PurePosixPath(str(node.get("source_file") or "").replace("\\", "/")).suffix
-    unique = len(resolve(graph, sym)) == 1
+    # A stub of the function inside a test (`ctx.f = () => ...`) is not a
+    # second definition of the code under test.
+    unique = len([n for n in resolve(graph, sym)
+                  if not _is_test_path(str(n.get("source_file") or ""))]) == 1
     hits = (_run_rg(sym, graph.root, _EXT_TO_GLOB.get(ext)) or []) if (not rows and unique) else []
     in_graph = {r[0] for r in rows}
     per_file: dict[str, list[int]] = {}

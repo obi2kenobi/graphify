@@ -67,3 +67,15 @@ def test_tests_finds_vm_loaded_harness_by_text(tmp_path, monkeypatch):
     rc, out = _run(["tests", "computeStock_", "--graph", str(gp)])
     assert rc == 0
     assert "tools/test-stock.js:4  (text, 2 call lines)" in out
+
+
+def test_tests_ignores_a_stub_of_the_function_inside_a_test(tmp_path, monkeypatch):
+    gp = _repo(tmp_path)
+    g = json.loads(gp.read_text())
+    g["nodes"].append({"id": "t_stub", "label": "computeStock_()", "source_file": "tools/test-other.js",
+                       "source_location": "L2"})
+    gp.write_text(json.dumps(g))
+    monkeypatch.setattr(terse.shutil, "which", lambda n: None if n == "rg" else "/usr/bin/" + n)
+    rc, out = _run(["tests", "gas/A.js:computeStock_", "--graph", str(gp)])
+    assert rc == 0
+    assert "tools/test-stock.js:4  (text, 2 call lines)" in out
